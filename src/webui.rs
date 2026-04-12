@@ -36,6 +36,7 @@ struct WebState {
     wifi_watchdog_scan_started_at: Option<u64>,
     wifi_watchdog_last_restart_at: Option<u64>,
     wifi_watchdog_consecutive_restarts: u8,
+    preserve_live_state_on_next_start: bool,
     logs: Vec<String>,
 }
 
@@ -202,6 +203,7 @@ pub fn run() -> Result<()> {
         wifi_watchdog_scan_started_at: None,
         wifi_watchdog_last_restart_at: None,
         wifi_watchdog_consecutive_restarts: 0,
+        preserve_live_state_on_next_start: false,
         logs: vec!["web ui initialized".to_string()],
     }));
 
@@ -894,8 +896,7 @@ fn handle_client(
             format!("selected scan interface set to {}", interface_name),
         );
         if s.runtime.capture.is_some() {
-            stop_wifi_capture(&mut s);
-            start_scans_if_needed(&mut s, &capture_tx, &bluetooth_tx);
+            reconfigure_wifi_capture(&mut s, &capture_tx, &bluetooth_tx);
         }
         return respond_json(&mut stream, "{\"ok\":true}");
     }
@@ -1030,8 +1031,7 @@ fn handle_client(
             ),
         );
         if s.runtime.capture.is_some() {
-            stop_wifi_capture(&mut s);
-            start_scans_if_needed(&mut s, &capture_tx, &bluetooth_tx);
+            reconfigure_wifi_capture(&mut s, &capture_tx, &bluetooth_tx);
         }
         return respond_json(&mut stream, "{\"ok\":true}");
     }
@@ -1121,8 +1121,7 @@ fn handle_client(
             ),
         );
         if s.runtime.capture.is_some() {
-            stop_wifi_capture(&mut s);
-            start_scans_if_needed(&mut s, &capture_tx, &bluetooth_tx);
+            reconfigure_wifi_capture(&mut s, &capture_tx, &bluetooth_tx);
         }
         return respond_json(&mut stream, "{\"ok\":true}");
     }
@@ -1295,11 +1294,23 @@ fn start_scans_with_selection(
         return;
     }
 
-    // Starting a new scan should begin from a clean live-state snapshot.
+    // Starting a new scan usually begins from a clean live-state snapshot.
+    // Internal Wi-Fi reconfiguration (lock/unlock) can request preserving current tables.
     let starting_fresh = state.runtime.capture.is_none() && state.runtime.bluetooth.is_none();
+    let preserve_live_state = state.preserve_live_state_on_next_start;
+    if starting_fresh {
+        state.preserve_live_state_on_next_start = false;
+    }
     if starting_fresh && (wifi_enabled || bluetooth_enabled) {
-        clear_live_scan_state(state);
-        push_log(state, "cleared previous scan state".to_string());
+        if preserve_live_state {
+            push_log(
+                state,
+                "preserving live AP/client/device state during scan reconfiguration".to_string(),
+            );
+        } else {
+            clear_live_scan_state(state);
+            push_log(state, "cleared previous scan state".to_string());
+        }
     }
 
     if wifi_enabled && state.runtime.capture.is_none() {
@@ -1550,6 +1561,28 @@ fn stop_bluetooth_scan(state: &mut WebState) {
     }
     maybe_export_bluetooth_data(state);
     push_log(state, "Bluetooth scanning stopped".to_string());
+}
+
+fn reconfigure_wifi_capture(
+    state: &mut WebState,
+    capture_tx: &Sender<CaptureEvent>,
+    bluetooth_tx: &Sender<BluetoothEvent>,
+) {
+    if let Some(runtime) = state.runtime.capture.take() {
+        runtime.stop();
+    } else {
+        return;
+    }
+    state.preserve_live_state_on_next_start = true;
+    state.wifi_watchdog_scan_started_at = None;
+    state.wifi_watchdog_last_restart_at = None;
+    state.wifi_watchdog_consecutive_restarts = 0;
+    push_log(
+        state,
+        "reconfiguring Wi-Fi capture with preserved live tables".to_string(),
+    );
+    let bluetooth_enabled = state.runtime.bluetooth.is_some() || state.settings.bluetooth_enabled;
+    start_scans_with_selection(state, capture_tx, bluetooth_tx, true, bluetooth_enabled);
 }
 
 fn clear_live_scan_state(state: &mut WebState) {
