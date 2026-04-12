@@ -27,11 +27,15 @@ struct WebState {
     settings: AppSettings,
     runtime: RuntimeHandles,
     wifi_interface_restore_types: HashMap<String, String>,
+    ap_lock_resume_modes: HashMap<String, ChannelSelectionMode>,
     access_points: HashMap<String, AccessPointRecord>,
     clients: HashMap<String, ClientRecord>,
     bluetooth_devices: HashMap<String, BluetoothDeviceRecord>,
     channel_usage: Vec<ChannelUsagePoint>,
     bt_enumeration_status: HashMap<String, BtEnumerationStatus>,
+    wifi_watchdog_scan_started_at: Option<u64>,
+    wifi_watchdog_last_restart_at: Option<u64>,
+    wifi_watchdog_consecutive_restarts: u8,
     logs: Vec<String>,
 }
 
@@ -111,6 +115,11 @@ struct ApLockRequest {
 }
 
 #[derive(Deserialize)]
+struct ClientLockRequest {
+    mac: String,
+}
+
+#[derive(Deserialize)]
 struct BluetoothEnumerateRequest {
     mac: String,
     confirm_active: Option<bool>,
@@ -172,22 +181,34 @@ struct ScanSetupRequest {
 }
 
 pub fn run() -> Result<()> {
-    let settings = AppSettings::load_from_disk().unwrap_or_default();
+    let mut settings = AppSettings::load_from_disk().unwrap_or_default();
+    // Always start in an idle state; scans begin only from explicit user action.
+    for iface in &mut settings.interfaces {
+        iface.enabled = false;
+        iface.monitor_interface_name = None;
+    }
+    settings.bluetooth_enabled = false;
+    settings.save_to_disk().ok();
     let state = Arc::new(Mutex::new(WebState {
         settings,
         runtime: RuntimeHandles::default(),
         wifi_interface_restore_types: HashMap::new(),
+        ap_lock_resume_modes: HashMap::new(),
         access_points: HashMap::new(),
         clients: HashMap::new(),
         bluetooth_devices: HashMap::new(),
         channel_usage: Vec::new(),
         bt_enumeration_status: HashMap::new(),
+        wifi_watchdog_scan_started_at: None,
+        wifi_watchdog_last_restart_at: None,
+        wifi_watchdog_consecutive_restarts: 0,
         logs: vec!["web ui initialized".to_string()],
     }));
 
     let (capture_tx, capture_rx) = unbounded::<CaptureEvent>();
     let (bluetooth_tx, bluetooth_rx) = unbounded::<BluetoothEvent>();
     spawn_event_pump(state.clone(), capture_rx, bluetooth_rx);
+    spawn_wifi_health_watchdog(state.clone(), capture_tx.clone(), bluetooth_tx.clone());
 
     let addr = "127.0.0.1:8787";
     let listener = TcpListener::bind(addr).with_context(|| format!("failed to bind web UI on {addr}"))?;
@@ -252,9 +273,11 @@ fn apply_capture_event(state: &mut WebState, event: CaptureEvent) {
                 return;
             }
             state.access_points.insert(ap.bssid.clone(), ap);
+            state.wifi_watchdog_consecutive_restarts = 0;
         }
         CaptureEvent::ClientSeen(client) => {
             state.clients.insert(client.mac.clone(), client);
+            state.wifi_watchdog_consecutive_restarts = 0;
         }
         CaptureEvent::ChannelUsage(usage) => {
             state.channel_usage.push(usage);
@@ -312,6 +335,75 @@ fn push_log(state: &mut WebState, line: String) {
         let trim = state.logs.len() - 120;
         state.logs.drain(0..trim);
     }
+}
+
+fn spawn_wifi_health_watchdog(
+    state: Arc<Mutex<WebState>>,
+    capture_tx: Sender<CaptureEvent>,
+    bluetooth_tx: Sender<BluetoothEvent>,
+) {
+    const CHECK_INTERVAL_SECS: u64 = 5;
+    const NO_DATA_GRACE_SECS: u64 = 30;
+    const RESTART_COOLDOWN_SECS: u64 = 120;
+    const MAX_CONSECUTIVE_RESTARTS: u8 = 3;
+
+    thread::spawn(move || loop {
+        thread::sleep(Duration::from_secs(CHECK_INTERVAL_SECS));
+        let Ok(mut s) = state.lock() else {
+            continue;
+        };
+
+        if s.runtime.capture.is_none() {
+            continue;
+        }
+
+        // Never apply watchdog recovery while any enabled interface is channel-locked.
+        if s.settings.interfaces.iter().any(|iface| {
+            iface.enabled && matches!(iface.channel_mode, ChannelSelectionMode::Locked { .. })
+        }) {
+            continue;
+        }
+
+        let now = epoch_timestamp();
+        let started_at = s.wifi_watchdog_scan_started_at.unwrap_or(now);
+        if s.wifi_watchdog_scan_started_at.is_none() {
+            s.wifi_watchdog_scan_started_at = Some(now);
+        }
+        if now.saturating_sub(started_at) < NO_DATA_GRACE_SECS {
+            continue;
+        }
+
+        if !s.access_points.is_empty() || !s.clients.is_empty() {
+            s.wifi_watchdog_consecutive_restarts = 0;
+            continue;
+        }
+
+        if s.wifi_watchdog_consecutive_restarts >= MAX_CONSECUTIVE_RESTARTS {
+            continue;
+        }
+        if let Some(last_restart) = s.wifi_watchdog_last_restart_at {
+            if now.saturating_sub(last_restart) < RESTART_COOLDOWN_SECS {
+                continue;
+            }
+        }
+
+        s.wifi_watchdog_last_restart_at = Some(now);
+        s.wifi_watchdog_consecutive_restarts =
+            s.wifi_watchdog_consecutive_restarts.saturating_add(1);
+        let attempt = s.wifi_watchdog_consecutive_restarts;
+        push_log(
+            &mut s,
+            format!(
+                "wifi watchdog: no AP/client data for {}s; restarting Wi-Fi capture (attempt {}/{})",
+                now.saturating_sub(started_at),
+                attempt,
+                MAX_CONSECUTIVE_RESTARTS
+            ),
+        );
+        stop_wifi_capture(&mut s);
+        let bluetooth_enabled = s.runtime.bluetooth.is_some() || s.settings.bluetooth_enabled;
+        start_scans_with_selection(&mut s, &capture_tx, &bluetooth_tx, true, bluetooth_enabled);
+    });
 }
 
 fn handle_client(
@@ -689,14 +781,21 @@ fn handle_client(
         };
 
         let mut found = false;
+        let mut clear_resume_for = None::<String>;
         for iface in &mut s.settings.interfaces {
             if iface.interface_name == selected_interface {
                 iface.enabled = req.wifi_enabled;
                 iface.channel_mode = channel_mode.clone();
+                if !matches!(channel_mode, ChannelSelectionMode::Locked { .. }) {
+                    clear_resume_for = Some(iface.interface_name.clone());
+                }
                 found = true;
             } else {
                 iface.enabled = false;
             }
+        }
+        if let Some(interface_name) = clear_resume_for {
+            s.ap_lock_resume_modes.remove(&interface_name);
         }
         if !found {
             s.settings.interfaces.push(InterfaceSettings {
@@ -883,27 +982,13 @@ fn handle_client(
             return respond_status(&mut stream, 404, "Not Found", "text/plain", b"ap not found");
         };
         let channel = ap.channel.unwrap_or(1);
-        let mut locked = false;
-        for iface in &mut s.settings.interfaces {
-            if iface.enabled && !locked {
-                iface.channel_mode = ChannelSelectionMode::Locked {
-                    channel,
-                    ht_mode: "HT20".to_string(),
-                };
-                locked = true;
-            }
-        }
-        if !locked {
-            if let Some(first) = s.settings.interfaces.first_mut() {
-                first.enabled = true;
-                first.channel_mode = ChannelSelectionMode::Locked {
-                    channel,
-                    ht_mode: "HT20".to_string(),
-                };
-                locked = true;
-            }
-        }
-        if !locked {
+        let target_idx = s
+            .settings
+            .interfaces
+            .iter()
+            .position(|iface| iface.enabled)
+            .or_else(|| (!s.settings.interfaces.is_empty()).then_some(0));
+        let Some(target_idx) = target_idx else {
             return respond_status(
                 &mut stream,
                 400,
@@ -911,12 +996,164 @@ fn handle_client(
                 "text/plain",
                 b"no interface configured",
             );
+        };
+
+        let (locked_iface, locked_ht_mode, previous_mode) = {
+            let iface = &mut s.settings.interfaces[target_idx];
+            iface.enabled = true;
+            let previous_mode = if !matches!(iface.channel_mode, ChannelSelectionMode::Locked { .. })
+            {
+                Some(iface.channel_mode.clone())
+            } else {
+                None
+            };
+            let lock_ht_mode = preferred_lock_ht_mode_for_ap(&ap, &iface.interface_name, channel);
+            iface.channel_mode = ChannelSelectionMode::Locked {
+                channel,
+                ht_mode: lock_ht_mode.clone(),
+            };
+            (iface.interface_name.clone(), lock_ht_mode, previous_mode)
+        };
+        if let Some(previous_mode) = previous_mode {
+            s.ap_lock_resume_modes
+                .insert(locked_iface.clone(), previous_mode);
         }
         s.settings.save_to_disk().ok();
         push_log(
             &mut s,
-            format!("locked selected interface to AP {} channel {}", bssid, channel),
+            format!(
+                "locked selected interface{} to AP {} channel {} ({})",
+                format!(" ({locked_iface})"),
+                bssid,
+                channel,
+                locked_ht_mode
+            ),
         );
+        if s.runtime.capture.is_some() {
+            stop_wifi_capture(&mut s);
+            start_scans_if_needed(&mut s, &capture_tx, &bluetooth_tx);
+        }
+        return respond_json(&mut stream, "{\"ok\":true}");
+    }
+
+    if method == "POST" && path == "/api/client/lock" {
+        let req = serde_json::from_slice::<ClientLockRequest>(body)
+            .context("invalid /api/client/lock payload")?;
+        let mut s = state.lock().map_err(|_| anyhow::anyhow!("state mutex poisoned"))?;
+        let mac = req.mac.trim().to_uppercase();
+        if mac.is_empty() {
+            return respond_status(&mut stream, 400, "Bad Request", "text/plain", b"missing mac");
+        }
+        let Some(client) = s.clients.get(&mac).cloned() else {
+            return respond_status(
+                &mut stream,
+                404,
+                "Not Found",
+                "text/plain",
+                b"client not found",
+            );
+        };
+        let Some(ap_bssid) = client.associated_ap.clone() else {
+            return respond_status(
+                &mut stream,
+                400,
+                "Bad Request",
+                "text/plain",
+                b"client is not associated to an AP",
+            );
+        };
+        let Some(ap) = s.access_points.get(&ap_bssid).cloned() else {
+            return respond_status(
+                &mut stream,
+                404,
+                "Not Found",
+                "text/plain",
+                b"associated AP not found",
+            );
+        };
+        let channel = ap.channel.unwrap_or(1);
+        let target_idx = s
+            .settings
+            .interfaces
+            .iter()
+            .position(|iface| iface.enabled)
+            .or_else(|| (!s.settings.interfaces.is_empty()).then_some(0));
+        let Some(target_idx) = target_idx else {
+            return respond_status(
+                &mut stream,
+                400,
+                "Bad Request",
+                "text/plain",
+                b"no interface configured",
+            );
+        };
+
+        let (locked_iface, locked_ht_mode, previous_mode) = {
+            let iface = &mut s.settings.interfaces[target_idx];
+            iface.enabled = true;
+            let previous_mode = if !matches!(iface.channel_mode, ChannelSelectionMode::Locked { .. })
+            {
+                Some(iface.channel_mode.clone())
+            } else {
+                None
+            };
+            let lock_ht_mode = preferred_lock_ht_mode_for_ap(&ap, &iface.interface_name, channel);
+            iface.channel_mode = ChannelSelectionMode::Locked {
+                channel,
+                ht_mode: lock_ht_mode.clone(),
+            };
+            (iface.interface_name.clone(), lock_ht_mode, previous_mode)
+        };
+        if let Some(previous_mode) = previous_mode {
+            s.ap_lock_resume_modes
+                .insert(locked_iface.clone(), previous_mode);
+        }
+        s.settings.save_to_disk().ok();
+        push_log(
+            &mut s,
+            format!(
+                "locked selected interface ({}) to client {} via AP {} channel {} ({})",
+                locked_iface,
+                mac,
+                ap_bssid,
+                channel,
+                locked_ht_mode
+            ),
+        );
+        if s.runtime.capture.is_some() {
+            stop_wifi_capture(&mut s);
+            start_scans_if_needed(&mut s, &capture_tx, &bluetooth_tx);
+        }
+        return respond_json(&mut stream, "{\"ok\":true}");
+    }
+
+    if method == "POST" && path == "/api/ap/unlock" {
+        let mut s = state.lock().map_err(|_| anyhow::anyhow!("state mutex poisoned"))?;
+        let target_idx = s
+            .settings
+            .interfaces
+            .iter()
+            .position(|iface| iface.enabled && matches!(iface.channel_mode, ChannelSelectionMode::Locked { .. }));
+        let Some(target_idx) = target_idx else {
+            return respond_json(
+                &mut stream,
+                "{\"ok\":true,\"message\":\"interface not currently locked\"}",
+            );
+        };
+        let iface_name = s.settings.interfaces[target_idx].interface_name.clone();
+        let restored_mode = s.ap_lock_resume_modes.remove(&iface_name);
+        let fallback_mode = {
+            let channels = actionable_channels_for_interface(&iface_name);
+            ChannelSelectionMode::HopAll {
+                channels: if channels.is_empty() { vec![1, 6, 11] } else { channels },
+                dwell_ms: 200,
+                ht_mode: "HT20".to_string(),
+                channel_ht_modes: BTreeMap::new(),
+            }
+        };
+        s.settings.interfaces[target_idx].channel_mode = restored_mode.unwrap_or(fallback_mode);
+        push_log(&mut s, format!("resumed channel hopping on {}", iface_name));
+        s.settings.save_to_disk().ok();
         if s.runtime.capture.is_some() {
             stop_wifi_capture(&mut s);
             start_scans_if_needed(&mut s, &capture_tx, &bluetooth_tx);
@@ -1127,6 +1364,9 @@ fn start_scans_with_selection(
         let mut prepared_interfaces = Vec::new();
         let mut attempted_names = HashSet::<String>::new();
         for iface in enabled_interfaces {
+            for line in capture::kill_interface_takeup_processes(&iface.interface_name) {
+                push_log(state, line);
+            }
             attempted_names.insert(iface.interface_name.clone());
             match capture::prepare_interface_for_capture(iface.clone(), true) {
                 Ok(prepared) => {
@@ -1175,6 +1415,9 @@ fn start_scans_with_selection(
                     channel_mode: channel_mode_template.clone(),
                     enabled: true,
                 };
+                for line in capture::kill_interface_takeup_processes(&fallback_name) {
+                    push_log(state, line);
+                }
                 match capture::prepare_interface_for_capture(fallback_iface.clone(), true) {
                     Ok(prepared) => {
                         push_log(
@@ -1244,6 +1487,9 @@ fn start_scans_with_selection(
                 passive_only: false,
             };
             state.runtime.capture = Some(capture::start_capture(config, capture_tx.clone()));
+            state.wifi_watchdog_scan_started_at = Some(epoch_timestamp());
+            state.wifi_watchdog_last_restart_at = None;
+            state.wifi_watchdog_consecutive_restarts = 0;
             push_log(state, "Wi-Fi scanning started".to_string());
         }
     } else if !wifi_enabled && state.runtime.capture.is_some() {
@@ -1292,6 +1538,9 @@ fn stop_wifi_capture(state: &mut WebState) {
         push_log(state, line);
     }
     maybe_export_wifi_data(state);
+    state.wifi_watchdog_scan_started_at = None;
+    state.wifi_watchdog_last_restart_at = None;
+    state.wifi_watchdog_consecutive_restarts = 0;
     push_log(state, "Wi-Fi scanning stopped".to_string());
 }
 
@@ -1580,6 +1829,44 @@ fn modes_for_channel(requested: &[String], channel: u16) -> Vec<String> {
     filtered.sort();
     filtered.dedup();
     filtered
+}
+
+fn preferred_lock_ht_mode_for_ap(ap: &AccessPointRecord, interface_name: &str, channel: u16) -> String {
+    let supported = actionable_ht_modes_for_interface(interface_name);
+    let mut preferred = Vec::<String>::new();
+    match ap.channel_width_mhz.unwrap_or(20) {
+        160 => preferred.push("160MHz".to_string()),
+        80 => preferred.push("80MHz".to_string()),
+        40 => {
+            preferred.push("HT40+".to_string());
+            preferred.push("HT40-".to_string());
+        }
+        10 => preferred.push("10MHz".to_string()),
+        5 => preferred.push("5MHz".to_string()),
+        _ => preferred.push("HT20".to_string()),
+    }
+    preferred.push("HT20".to_string());
+    preferred.push("NOHT".to_string());
+
+    for candidate in preferred {
+        if !mode_allowed_for_channel(&candidate, channel) {
+            continue;
+        }
+        if supported.is_empty() {
+            return candidate;
+        }
+        if let Some(found) = supported
+            .iter()
+            .find(|mode| mode.eq_ignore_ascii_case(&candidate))
+        {
+            return found.clone();
+        }
+    }
+
+    modes_for_channel(&supported, channel)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| "HT20".to_string())
 }
 
 fn map_path(request_path: &str) -> PathBuf {

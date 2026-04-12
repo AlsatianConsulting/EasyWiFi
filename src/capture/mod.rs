@@ -238,6 +238,79 @@ fn command_exists(cmd: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn run_command_output(command: &mut Command) -> Result<std::process::Output> {
+    command.output().context("failed to execute command")
+}
+
+fn command_error_text(output: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !stderr.is_empty() {
+        stderr
+    } else if !stdout.is_empty() {
+        stdout
+    } else {
+        format!("exit status {}", output.status)
+    }
+}
+
+pub fn kill_interface_takeup_processes(interface: &str) -> Vec<String> {
+    let mut status = Vec::new();
+
+    if command_exists("nmcli") {
+        match run_command_output(
+            Command::new("nmcli").args(["device", "set", interface, "managed", "no"]),
+        ) {
+            Ok(output) if output.status.success() => status.push(format!(
+                "{}: disabled NetworkManager management for capture",
+                interface
+            )),
+            Ok(output) => status.push(format!(
+                "{}: could not disable NetworkManager management ({})",
+                interface,
+                command_error_text(&output)
+            )),
+            Err(err) => status.push(format!(
+                "{}: failed running nmcli device set managed no ({})",
+                interface, err
+            )),
+        }
+    }
+
+    let kill_patterns = [
+        ("wpa_supplicant", format!(r"wpa_supplicant.*{}", interface)),
+        ("iwd", format!(r"iwd.*{}", interface)),
+        ("dhclient", format!(r"dhclient.*{}", interface)),
+        ("dhcpcd", format!(r"dhcpcd.*{}", interface)),
+        ("udhcpc", format!(r"udhcpc.*{}", interface)),
+    ];
+
+    for (name, pattern) in kill_patterns {
+        match run_command_output(Command::new("pkill").args(["-f", &pattern])) {
+            Ok(output) if output.status.success() => status.push(format!(
+                "{}: stopped {} process(es) using this interface",
+                interface, name
+            )),
+            Ok(output) => {
+                if output.status.code() != Some(1) {
+                    status.push(format!(
+                        "{}: failed to stop {} process(es) ({})",
+                        interface,
+                        name,
+                        command_error_text(&output)
+                    ));
+                }
+            }
+            Err(err) => status.push(format!(
+                "{}: failed to run pkill for {} ({})",
+                interface, name, err
+            )),
+        }
+    }
+
+    status
+}
+
 fn resolve_command_path(cmd: &str) -> Option<String> {
     if command_exists(cmd) {
         return Some(cmd.to_string());
@@ -1863,7 +1936,11 @@ fn run_interface_capture(
     }
 }
 
-fn build_pcap_saver_args(interface_name: &str, output_path: &Path, link_type: &str) -> Vec<String> {
+fn build_pcap_saver_args(
+    interface_name: &str,
+    output_path: &Path,
+    link_type: &str,
+) -> Vec<String> {
     vec![
         "-i".to_string(),
         interface_name.to_string(),
@@ -2265,6 +2342,7 @@ fn run_channel_control_loop(
             }
         }
         while !stop_flag.load(Ordering::Relaxed) {
+            let _ = set_channel_with_ht(interface_name, channel, &ht_mode);
             thread::sleep(Duration::from_secs(1));
         }
         return;
