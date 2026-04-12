@@ -4,6 +4,8 @@ import { PieChart, Pie, Cell, ResponsiveContainer, Tooltip } from "recharts";
 
 interface ClientDetailPanelProps {
   client: ClientRecord | null;
+  onLockToClientChannel?: (mac: string) => void;
+  actionStatus?: { is_error: boolean; message: string } | null;
 }
 
 const formatBytes = (bytes: number) => {
@@ -14,7 +16,7 @@ const formatBytes = (bytes: number) => {
   return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + " " + sizes[i];
 };
 
-const ClientDetailPanel = ({ client }: ClientDetailPanelProps) => {
+const ClientDetailPanel = ({ client, onLockToClientChannel, actionStatus }: ClientDetailPanelProps) => {
   if (!client) {
     return (
       <div className="flex h-full items-center justify-center text-muted-foreground text-sm">
@@ -39,7 +41,22 @@ const ClientDetailPanel = ({ client }: ClientDetailPanelProps) => {
         <p className=" text-[10px] text-muted-foreground mt-0.5">{client.mac}</p>
       </div>
 
-      <RSSIMeter rssi={client.rssiDbm ?? -100} />
+      <RSSIMeter rssi={client.rssiDbm ?? -100} size="small" />
+      {onLockToClientChannel && (
+        <div className="rounded-lg border border-border bg-secondary/30 p-3">
+          <button
+            className="rounded-md border border-border bg-primary px-2 py-1 text-[10px] font-medium text-primary-foreground"
+            onClick={() => onLockToClientChannel(client.mac)}
+          >
+            Lock To Client AP Channel
+          </button>
+          {actionStatus?.message && (
+            <p className={`mt-2 text-[10px] ${actionStatus.is_error ? "text-destructive" : "text-emerald-400"}`}>
+              {actionStatus.message}
+            </p>
+          )}
+        </div>
+      )}
 
       <div className="grid grid-cols-2 gap-2">
         {[

@@ -5,10 +5,14 @@ interface HeaderBarProps {
   onTabChange: (tab: string) => void;
   scanning: boolean;
   scanningWifi: boolean;
+  scanningBluetooth: boolean;
   currentHopChannel: number | null;
+  scanMode?: "locked" | "hop_specific";
+  lockedChannel?: number | null;
   onToggleScan: () => void;
   apCount: number;
   clientCount: number;
+  bluetoothCount: number;
   onOpenPreferences: () => void;
 }
 
@@ -23,12 +27,23 @@ const HeaderBar = ({
   onTabChange,
   scanning,
   scanningWifi,
+  scanningBluetooth,
   currentHopChannel,
+  scanMode,
+  lockedChannel,
   onToggleScan,
   apCount,
   clientCount,
+  bluetoothCount,
   onOpenPreferences,
 }: HeaderBarProps) => {
+  const wifiStatus = !scanningWifi
+    ? "Not Scanning"
+    : scanMode === "locked"
+      ? "Locked"
+      : "Scanning";
+  const btStatus = scanningBluetooth ? "Scanning" : "Not Scanning";
+
   return (
     <header className="flex flex-col gap-2 border-b border-border bg-card px-2 py-2 md:flex-row md:items-center md:justify-between md:px-4">
       <div className="flex min-w-0 items-center justify-between gap-2 md:justify-start md:gap-3">
@@ -60,8 +75,18 @@ const HeaderBar = ({
         <div className="flex items-center gap-2 text-[10px] text-muted-foreground md:gap-4 md:text-xs">
           <span>APs: <span className=" text-foreground">{apCount}</span></span>
           <span>Clients: <span className=" text-foreground">{clientCount}</span></span>
+          <span>Bluetooth: <span className=" text-foreground">{bluetoothCount}</span></span>
+          <span>Wi-Fi Status: <span className=" text-foreground">{wifiStatus}</span></span>
+          <span>Bluetooth Status: <span className=" text-foreground">{btStatus}</span></span>
           <span>
-            Hop: <span className=" text-foreground">{scanningWifi ? (currentHopChannel ?? "—") : "—"}</span>
+            {scanMode === "locked" ? "Locked" : "Hop"}:{" "}
+            <span className=" text-foreground">
+              {scanningWifi
+                ? scanMode === "locked"
+                  ? lockedChannel ?? "—"
+                  : currentHopChannel ?? "—"
+                : "—"}
+            </span>
           </span>
         </div>
 

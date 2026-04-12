@@ -222,27 +222,35 @@ const Index = () => {
   }, []);
 
   useEffect(() => {
-    if (selectedAP && !accessPoints.some((ap) => ap.bssid === selectedAP.bssid)) {
-      setSelectedAP(accessPoints[0] ?? null);
-    } else if (!selectedAP && accessPoints.length > 0) {
+    if (selectedAP) {
+      const latest = accessPoints.find((ap) => ap.bssid === selectedAP.bssid) ?? null;
+      setSelectedAP(latest);
+    } else if (accessPoints.length > 0) {
       setSelectedAP(accessPoints[0]);
     }
   }, [accessPoints, selectedAP]);
 
   useEffect(() => {
-    if (selectedClient && !allClients.some((c) => c.mac === selectedClient.mac)) {
-      setSelectedClient(allClients[0] ?? null);
+    if (selectedClient) {
+      const latest = allClients.find((c) => c.mac === selectedClient.mac) ?? null;
+      setSelectedClient(latest);
     }
   }, [allClients, selectedClient]);
 
   useEffect(() => {
-    if (
-      selectedBTDevice &&
-      !bluetoothDevices.some((d) => d.mac === selectedBTDevice.mac)
-    ) {
-      setSelectedBTDevice(bluetoothDevices[0] ?? null);
+    if (selectedBTDevice) {
+      const latest = bluetoothDevices.find((d) => d.mac === selectedBTDevice.mac) ?? null;
+      setSelectedBTDevice(latest);
     }
   }, [bluetoothDevices, selectedBTDevice]);
+
+  useEffect(() => {
+    if (scanSetupOpen) return;
+    const t = window.setInterval(() => {
+      refreshScanSetup().catch((err) => setApiError(String(err)));
+    }, 1500);
+    return () => window.clearInterval(t);
+  }, [refreshScanSetup, scanSetupOpen]);
 
   const renderMainContent = () => {
     switch (activeTab) {
@@ -285,7 +293,29 @@ const Index = () => {
     if (!settings.showDetailPane) return null;
     switch (activeTab) {
       case "clients":
-        return <ClientDetailPanel client={selectedClient} />;
+        return (
+          <ClientDetailPanel
+            client={selectedClient}
+            onLockToClientChannel={(mac) => {
+              setApActionStatus({ message: "locking to client AP channel...", is_error: false });
+              fetch("/api/client/lock", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ mac }),
+              })
+                .then((res) => {
+                  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                  setApActionStatus({ message: "client channel lock applied", is_error: false });
+                  return Promise.all([refreshState(), refreshScanSetup()]);
+                })
+                .catch((err) => {
+                  setApActionStatus({ message: String(err), is_error: true });
+                  setApiError(String(err));
+                });
+            }}
+            actionStatus={apActionStatus}
+          />
+        );
       case "bluetooth":
         return (
           <BluetoothDetailPanel
@@ -333,7 +363,20 @@ const Index = () => {
                 .then((res) => {
                   if (!res.ok) throw new Error(`HTTP ${res.status}`);
                   setApActionStatus({ message: "AP lock applied", is_error: false });
-                  return refreshState();
+                  return Promise.all([refreshState(), refreshScanSetup()]);
+                })
+                .catch((err) => {
+                  setApActionStatus({ message: String(err), is_error: true });
+                  setApiError(String(err));
+                });
+            }}
+            onUnlockAp={() => {
+              setApActionStatus({ message: "resuming channel hop...", is_error: false });
+              fetch("/api/ap/unlock", { method: "POST" })
+                .then((res) => {
+                  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                  setApActionStatus({ message: "channel hopping resumed", is_error: false });
+                  return Promise.all([refreshState(), refreshScanSetup()]);
                 })
                 .catch((err) => {
                   setApActionStatus({ message: String(err), is_error: true });
@@ -341,6 +384,10 @@ const Index = () => {
                 });
             }}
             actionStatus={apActionStatus}
+            lockState={{
+              isLocked: scanSetup?.mode === "locked",
+              lockedChannel: scanSetup?.locked_channel ?? null,
+            }}
           />
         );
     }
@@ -353,7 +400,10 @@ const Index = () => {
         onTabChange={(tab) => { setActiveTab(tab); if (tab !== "clients") setApFilter(null); }}
         scanning={scanning}
         scanningWifi={scanningWifi}
+        scanningBluetooth={scanningBluetooth}
         currentHopChannel={currentHopChannel}
+        scanMode={scanSetup?.mode}
+        lockedChannel={scanSetup?.locked_channel ?? null}
         onToggleScan={() => {
           if (scanning) {
             postScan("/api/scan/stop").catch((err) => {
@@ -371,6 +421,7 @@ const Index = () => {
         }}
         apCount={accessPoints.length}
         clientCount={allClients.length}
+        bluetoothCount={bluetoothDevices.length}
         onOpenPreferences={() => setPrefsOpen(true)}
       />
 
@@ -405,7 +456,12 @@ const Index = () => {
             <span>Mode: <span className=" text-foreground">{scanningWifi ? "Monitor" : "Idle"}</span></span>
             {scanningWifi && (
               <span>
-                Hop Channel: <span className=" text-foreground">{currentHopChannel ?? "—"}</span>
+                {scanSetup?.mode === "locked" ? "Locked Channel: " : "Hop Channel: "}
+                <span className=" text-foreground">
+                  {scanSetup?.mode === "locked"
+                    ? scanSetup?.locked_channel ?? "—"
+                    : currentHopChannel ?? "—"}
+                </span>
               </span>
             )}
           </div>

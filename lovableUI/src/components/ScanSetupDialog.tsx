@@ -99,7 +99,7 @@ const ScanSetupDialog = ({
   const [caps, setCaps] = useState<InterfaceCapabilities>(defaultCapabilities);
   const [saving, setSaving] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
-  const [hopPreset, setHopPreset] = useState<"all" | "all_24" | "all_5" | "all_6" | "selected">("selected");
+  const [hopPreset, setHopPreset] = useState<"all" | "all_24" | "all_5" | "all_6" | "selected">("all");
 
   useEffect(() => {
     if (open) {
@@ -162,6 +162,10 @@ const ScanSetupDialog = ({
     }
   }, [open, model, sortedChannels]);
 
+  const has24 = useMemo(() => sortedChannels.some((ch) => ch >= 1 && ch <= 14), [sortedChannels]);
+  const has5 = useMemo(() => sortedChannels.some((ch) => ch >= 32 && ch <= 177), [sortedChannels]);
+  const has6 = useMemo(() => sortedChannels.some((ch) => ch > 177), [sortedChannels]);
+
   const hopPresetChannels = useMemo(() => {
     if (hopPreset === "all") return sortedChannels;
     if (hopPreset === "all_24") return sortedChannels.filter((ch) => ch >= 1 && ch <= 14);
@@ -177,6 +181,27 @@ const ScanSetupDialog = ({
   }, [model, hopPreset, hopPresetChannels]);
   const lockChannel = model?.locked_channel ?? bandChannels[0] ?? sortedChannels[0] ?? 1;
   const lockAllowedModes = useMemo(() => modesForChannel(caps.ht_modes, lockChannel), [caps.ht_modes, lockChannel]);
+
+  useEffect(() => {
+    if (!open || !model) return;
+    if (!has5 && hopPreset === "all_5") setHopPreset("all");
+    if (!has6 && hopPreset === "all_6") setHopPreset("all");
+  }, [open, model, has5, has6, hopPreset]);
+
+  useEffect(() => {
+    if (!open || !model) return;
+    if (model.mode !== "hop_specific") return;
+    const isLegacyDefault =
+      (model.hop_channels.length === 0) ||
+      (model.hop_channels.length === 3 &&
+        model.hop_channels.includes(1) &&
+        model.hop_channels.includes(6) &&
+        model.hop_channels.includes(11));
+    if (isLegacyDefault && sortedChannels.length > 0) {
+      setHopPreset("all");
+      setModel((m) => (m ? { ...m, hop_channels: [...sortedChannels] } : m));
+    }
+  }, [open, model, sortedChannels]);
   if (!model) return null;
   const handleSaveAndStart = async () => {
     if (!model.wifi_enabled && !model.bluetooth_enabled) {
@@ -439,8 +464,8 @@ const ScanSetupDialog = ({
                     <SelectContent>
                       <SelectItem value="all">Hop All</SelectItem>
                       <SelectItem value="all_24">Hop 2.4 GHz</SelectItem>
-                      <SelectItem value="all_5">Hop 5 GHz</SelectItem>
-                      <SelectItem value="all_6">Hop 6 GHz</SelectItem>
+                      {has5 && <SelectItem value="all_5">Hop 5 GHz</SelectItem>}
+                      {has6 && <SelectItem value="all_6">Hop 6 GHz</SelectItem>}
                       <SelectItem value="selected">Hop Selected</SelectItem>
                     </SelectContent>
                   </Select>

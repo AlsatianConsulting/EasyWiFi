@@ -3,7 +3,7 @@ name = "easywifi"
 version = "0.1.1-rc1"
 edition = "2021"
 description = "EasyWiFi passive Wi-Fi and Bluetooth analysis app"
-license = "MIT"
+license = "Apache-2.0"
 default-run = "easywifi"
 
 [lib]

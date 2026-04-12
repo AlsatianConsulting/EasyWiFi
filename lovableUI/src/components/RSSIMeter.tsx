@@ -3,9 +3,10 @@ import React from "react";
 interface RSSIMeterProps {
   rssi: number;
   compactOnWide?: boolean;
+  size?: "normal" | "small";
 }
 
-const RSSIMeter: React.FC<RSSIMeterProps> = ({ rssi, compactOnWide = true }) => {
+const RSSIMeter: React.FC<RSSIMeterProps> = ({ rssi, compactOnWide = true, size = "normal" }) => {
   // Map RSSI (-100 to -30) across the visible top semicircle (left=weak right=strong).
   const clampedRssi = Math.max(-100, Math.min(-30, rssi));
   const normalized = (clampedRssi + 100) / 70; // 0 (weak) to 1 (strong)
@@ -20,16 +21,22 @@ const RSSIMeter: React.FC<RSSIMeterProps> = ({ rssi, compactOnWide = true }) => 
     return "Very Weak";
   };
 
+  const small = size === "small";
+
   return (
-    <div className={`rounded-lg border border-border bg-card p-3 ${compactOnWide ? "2xl:max-w-[260px] 2xl:p-2" : ""}`}>
+    <div
+      className={`rounded-lg border border-border bg-card ${small ? "max-w-[238px] p-2.5" : "p-3"} ${compactOnWide ? "2xl:max-w-[325px] 2xl:p-2.5" : ""}`}
+    >
       <div className="mb-1 flex items-center justify-between">
         <span className="text-[10px] uppercase tracking-wider text-muted-foreground font-medium">
           Signal Strength Meter
         </span>
-        <span className={`${compactOnWide ? "2xl:text-xs" : ""} text-sm font-bold text-foreground`}>{rssi} dBm</span>
+        <span className={`${compactOnWide ? "2xl:text-xs" : ""} ${small ? "text-[10px]" : "text-sm"} font-bold text-foreground`}>
+          {rssi} dBm
+        </span>
       </div>
 
-      <svg viewBox="0 0 300 170" className={`${compactOnWide ? "2xl:h-[96px]" : ""} w-full`}>
+      <svg viewBox="0 0 300 170" className={`${small ? "h-[92px]" : ""} ${compactOnWide ? "2xl:h-[120px]" : ""} w-full`}>
         {/* Arc background segments: Red → Yellow → Green */}
         <defs>
           <linearGradient id="meterGradient" x1="0%" y1="0%" x2="100%" y2="0%">
@@ -103,7 +110,14 @@ const RSSIMeter: React.FC<RSSIMeterProps> = ({ rssi, compactOnWide = true }) => 
         />
 
         {/* Label */}
-        <text x="150" y="160" textAnchor="middle" fill="hsl(210, 20%, 92%)" fontSize={compactOnWide ? "10" : "11"} fontWeight="600">
+        <text
+          x="150"
+          y="160"
+          textAnchor="middle"
+          fill="hsl(210, 20%, 92%)"
+          fontSize={small ? "8" : compactOnWide ? "10" : "11"}
+          fontWeight="600"
+        >
           {getLabel()}
         </text>
       </svg>

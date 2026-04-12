@@ -49,7 +49,7 @@ const BluetoothDetailPanel = ({ device, onEnumerateServices, enumerationStatus }
       </div>
 
       <div className="self-stretch 2xl:self-start">
-        <RSSIMeter rssi={device.rssiDbm ?? -100} compactOnWide />
+        <RSSIMeter rssi={device.rssiDbm ?? -100} size="small" />
       </div>
 
       <div className="grid grid-cols-2 gap-2">

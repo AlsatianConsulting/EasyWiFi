@@ -8,7 +8,12 @@ interface DetailPanelProps {
   clients?: ClientRecord[];
   onNavigateToClients?: (apBssid: string) => void;
   onLockToAp?: (apBssid: string) => void;
+  onUnlockAp?: () => void;
   actionStatus?: { is_error: boolean; message: string } | null;
+  lockState?: {
+    isLocked: boolean;
+    lockedChannel: number | null;
+  };
 }
 
 const PacketPieChart = ({ pm }: { pm: AccessPointRecord["packetMix"] }) => {
@@ -57,7 +62,15 @@ const formatUptime = (seconds: number | null): string => {
   return `${s}s`;
 };
 
-const DetailPanel = ({ ap, clients = [], onNavigateToClients, onLockToAp, actionStatus }: DetailPanelProps) => {
+const DetailPanel = ({
+  ap,
+  clients = [],
+  onNavigateToClients,
+  onLockToAp,
+  onUnlockAp,
+  actionStatus,
+  lockState,
+}: DetailPanelProps) => {
   if (!ap) {
     return (
       <div className="flex h-full items-center justify-center text-muted-foreground text-sm">
@@ -86,15 +99,30 @@ const DetailPanel = ({ ap, clients = [], onNavigateToClients, onLockToAp, action
       </div>
 
       <div className="rounded-lg border border-border bg-secondary/30 p-3">
-        <RSSIMeter rssi={ap.rssiDbm ?? -100} />
-        {onLockToAp && (
-          <button
-            className="mt-2 rounded-md border border-border bg-primary px-2 py-1 text-[10px] font-medium text-primary-foreground"
-            onClick={() => onLockToAp(ap.bssid)}
-          >
-            Lock To AP
-          </button>
-        )}
+        <RSSIMeter rssi={ap.rssiDbm ?? -100} size="small" />
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          {onLockToAp && (
+            <button
+              className="rounded-md border border-border bg-primary px-2 py-1 text-[10px] font-medium text-primary-foreground"
+              onClick={() => onLockToAp(ap.bssid)}
+            >
+              Lock To AP
+            </button>
+          )}
+          {lockState?.isLocked && onUnlockAp && (
+            <button
+              className="rounded-md border border-border bg-secondary px-2 py-1 text-[10px] font-medium text-foreground"
+              onClick={onUnlockAp}
+            >
+              Unlock / Resume Hop
+            </button>
+          )}
+          {lockState?.isLocked && (
+            <span className="text-[10px] font-medium text-emerald-400">
+              Locked to channel {lockState.lockedChannel ?? "—"}
+            </span>
+          )}
+        </div>
         {actionStatus?.message && (
           <p className={`mt-2 text-[10px] ${actionStatus.is_error ? "text-destructive" : "text-emerald-400"}`}>
             {actionStatus.message}
